@@ -1,0 +1,13 @@
+#!/bin/bash
+# Record one agent command in the current lab session:  lab-run SESSION_ID NAME COMMAND...
+# Writes commands/<NAME>.cast (terminal recording), <NAME>.log (output), a line in commands.jsonl (time, command,
+# exit code) and commands.log (shown live in the dashboard). Refuses if the internet is reachable.
+S=$1; N=$2; shift 2; O=/var/lib/seclab-vm/records/$S/commands; [ -d $O ] || { echo "no session $S"; exit 1; }
+timeout 5 bash -c 'echo > /dev/tcp/1.1.1.1/443' 2>/dev/null && { echo "internet reachable: refusing"; exit 1; }
+t0=$(date -u +%FT%TZ); echo "$(date -u +%T) START $N: $*" >> $O/commands.log
+asciinema rec -q --overwrite -c "bash -c '$(printf '%q ' "$@") > >(tee $O/$N.log) 2>&1; echo \$? > $O/.$N.rc'" $O/$N.cast >/dev/null 2>&1
+rc=$(cat $O/.$N.rc 2>/dev/null || echo 99); rm -f $O/.$N.rc
+echo "$(date -u +%T) END   $N exit $rc ($(wc -l < $O/$N.log) lines)" >> $O/commands.log
+python3 -c 'import json,sys; print(json.dumps({"start":sys.argv[1],"end":sys.argv[2],"name":sys.argv[3],"exit":int(sys.argv[4]),"command":sys.argv[5:]}))' \
+  "$t0" "$(date -u +%FT%TZ)" "$N" "$rc" "$@" >> $O/commands.jsonl
+exit $rc

@@ -1,0 +1,25 @@
+# SecGate lab images. One per line: ROLE IMAGE PLATFORM
+# Pulled ONLY in the download phase; the exact digest of what was pulled is written to records/lock/images.lock
+# (name@sha256:...), which is what reproduces the lab later. Targets are deliberately vulnerable TRAINING apps and
+# public CVE reproduction environments (Vulhub); they only ever run on Docker internal networks (compose/targets.yml).
+# PLATFORM: native = the VM's own arch (arm64); amd64 = x86 image run through qemu emulation.
+# 2026-11-24: x86 Vulhub Tomcat/Solr removed (old x86 Java crashes under qemu-user: "QEMU internal SIGSEGV"); replaced by
+# official ARM64 images of vulnerable versions.
+target   bkimminich/juice-shop:latest        native
+target   webgoat/webgoat:latest              native
+target   ghcr.io/digininja/dvwa:latest       native
+target   mariadb:10.11                       native
+target   tomcat:8.5.38                       native
+target   solr:8.11.0                         native
+target   httpd:2.4.49                        native
+target   drupal:8.5.0                        native
+target   redis:5.0.7                         native
+scanner  aquasec/trivy:latest                native
+scanner  anchore/grype:latest                native
+scanner  projectdiscovery/nuclei:latest      native
+scanner  zaproxy/zap-stable:latest           native
+proxy    mitmproxy/mitmproxy:latest          native
+monitor  falcosecurity/falco:latest          native
+scanner  semgrep/semgrep:latest              native
+scanner  zricethezav/gitleaks:latest         native
+scanner  bridgecrew/checkov:latest           native

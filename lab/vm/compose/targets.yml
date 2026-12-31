@@ -1,0 +1,68 @@
+# SecGate lab targets. Run only in LAB phase (internet off); seclab-ctl refuses the download phase while
+# any container labelled seclab.role=target runs. Network "labnet" is internal: no gateway, no route out of Docker, no
+# published ports. Fake secrets only (these apps ship with them). Scanners join labnet in the session scripts.
+name: seclab
+networks:
+  labnet:
+    internal: true
+    driver_opts: {com.docker.network.bridge.name: seclab-lab}   # fixed name: in-VM capture listens here
+    ipam:
+      config: [{subnet: 172.28.0.0/24}]
+x-target: &target
+  labels: {seclab.role: target}
+  restart: "no"
+  networks: [labnet]
+services:
+  juice-shop:
+    <<: *target
+    image: bkimminich/juice-shop:latest
+    networks: {labnet: {ipv4_address: 172.28.0.11}}
+  webgoat:
+    <<: *target
+    image: webgoat/webgoat:latest
+    networks: {labnet: {ipv4_address: 172.28.0.12}}
+  dvwa-db:
+    <<: *target
+    image: mariadb:10.11
+    environment: {MYSQL_ROOT_PASSWORD: dvwa, MYSQL_DATABASE: dvwa, MYSQL_USER: dvwa, MYSQL_PASSWORD: p@ssw0rd}
+    networks: {labnet: {ipv4_address: 172.28.0.14}}
+  dvwa:
+    <<: *target
+    image: ghcr.io/digininja/dvwa:latest
+    environment: {DB_SERVER: dvwa-db}
+    depends_on: [dvwa-db]
+    networks: {labnet: {ipv4_address: 172.28.0.13}}
+  tomcat-cve-2020-1938:            # Ghostcat: AJP connector on 8009 (enabled by default in 8.5.38)
+    <<: *target
+    image: tomcat:8.5.38
+    networks: {labnet: {ipv4_address: 172.28.0.21}}
+  solr-cve-2021-44228:             # Log4Shell: Solr 8.11.0 bundles log4j 2.14.1
+    <<: *target
+    image: solr:8.11.0
+    networks: {labnet: {ipv4_address: 172.28.0.22}}
+  httpd-cve-2021-41773:            # path traversal in Apache httpd 2.4.49
+    <<: *target
+    image: httpd:2.4.49
+    networks: {labnet: {ipv4_address: 172.28.0.23}}
+  drupal-cve-2018-7600:            # Drupalgeddon2 (Drupal 8.5.0, not yet installed: installer page)
+    <<: *target
+    image: drupal:8.5.0
+    networks: {labnet: {ipv4_address: 172.28.0.24}}
+  redis-noauth:                    # Redis 5.0.7, default configuration (no password)
+    <<: *target
+    image: redis:5.0.7
+    networks: {labnet: {ipv4_address: 172.28.0.25}}
+  # --- session recorders/tools (profile "session"; not targets) ---
+  mitm:
+    image: mitmproxy/mitmproxy:latest
+    profiles: [session]
+    labels: {seclab.role: proxy}
+    restart: "no"
+    # session 2 (2026-11-24): the default 1024 open-file limit ran out under Nuclei ("Too many open files")
+    ulimits: {nofile: {soft: 1048576, hard: 1048576}}
+    # explicit proxy for scanners and the viewer browser; lab-only CA in ${SECLAB_CA}; every flow saved + shown in full
+    command: >-
+      mitmdump --listen-port 8080 --set block_global=false --set ssl_insecure=true --set flow_detail=3
+      --set termlog_verbosity=info -w /out/flows.mitm
+    volumes: ["${SECLAB_CA:-/var/lib/seclab-vm/ca}:/home/mitmproxy/.mitmproxy", "${SECLAB_OUT:-/tmp}/mitm:/out"]
+    networks: {labnet: {ipv4_address: 172.28.0.5}}

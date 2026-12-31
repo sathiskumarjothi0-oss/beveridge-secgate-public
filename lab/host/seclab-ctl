@@ -1,0 +1,142 @@
+#!/bin/bash
+# seclab-ctl: the ONLY privileged entry point of the SecGate lab (installed root-owned at /usr/local/sbin/seclab-ctl).
+# Called by the lab app and by the agent through one narrow sudoers rule; every argument is checked against a fixed list.
+# Every call is logged (append-only) to /var/log/seclab/ctl.log. Lab = LXD VM "seclab" on bridge "seclabbr0".
+#
+# Commands
+#   status                 JSON: VM state, network phase, deadline, recorders, current session
+#   start                  start the VM in LAB phase (no internet), open a session (records config for reproducibility),
+#                          arm the auto-stop deadline (8 h)
+#   stop                   graceful VM stop (60 s, then forced), lab phase, session closed
+#   kill                   EMERGENCY: cut all lab networking at once, take the bridge down, force-stop the VM
+#   extend                 move the auto-stop deadline to now + 8 h
+#   phase-download         internet ON for the VM (private ranges stay blocked), only while no lab target runs;
+#                          reverts to lab phase automatically after 4 h
+#   phase-lab              internet OFF (default; also the state after every boot)
+#   checks                 isolation self-test from inside the VM (lab phase): router, lab host, home network, internet
+#                          and DNS must ALL be unreachable; JSON result, also saved in the session
+#   snapshot NAME | restore NAME | snapshots
+#   net-up                 bring the bridge back up after a kill (still lab phase)
+set -u
+export PATH=/snap/bin:/usr/sbin:/usr/bin:/sbin:/bin
+VM=seclab; BR=seclabbr0; VMIP=10.200.0.10
+ST=/var/lib/seclab; LOG=/var/log/seclab/ctl.log
+# this site's private values (operator account, home-network addresses): /etc/seclab/site.env, installed by setup
+[ -r /etc/seclab/site.env ] && . /etc/seclab/site.env
+OWNER=${SECLAB_OWNER:?/etc/seclab/site.env missing}; LANIP=${SECLAB_HOST_LAN_IP:?}; ROUTER=${SECLAB_ROUTER_IP:?}
+REC=/home/$OWNER/seclab-records
+mkdir -p $ST /var/log/seclab
+log() { echo "$(date -u +%FT%TZ) uid=${SUDO_UID:-0} user=${SUDO_USER:-root} $*" >> $LOG; }
+die() { log "ERROR $*"; echo "{\"ok\": false, \"error\": \"$*\"}"; exit 1; }
+ok() { echo "{\"ok\": true, \"msg\": \"$*\"}"; }
+vm_state() { lxc list "^$VM\$" --format csv -c s 2>/dev/null | head -1; }
+phase() { cat $ST/phase 2>/dev/null || echo lab; }
+
+fw_ok() { nft list chain inet seclab forward >/dev/null 2>&1 && nft list chain inet seclab input >/dev/null 2>&1; }
+ensure_fw() {  # fail closed: no backstop firewall -> lab bridge down, and the caller refuses to continue
+  fw_ok || nft -f /etc/seclab/seclab.nft 2>>$LOG
+  if ! fw_ok; then ip link set $BR down 2>/dev/null; lxc stop $VM --force 2>/dev/null; die "backstop firewall not loaded: lab bridge taken down, VM stopped"; fi
+}
+set_gate() {  # $1 = lab | download; any nft failure -> fail closed
+  ensure_fw
+  trap 'ip link set $BR down 2>/dev/null; die "firewall gate change failed: lab bridge taken down"' ERR
+  set -e
+  if [ "$1" = download ]; then
+    nft flush chain inet seclab gate && nft add rule inet seclab gate accept
+    nft flush chain inet seclab dns_gate && nft add rule inet seclab dns_gate accept
+  else
+    nft flush chain inet seclab gate && nft add rule inet seclab gate log prefix '"SECLAB-BLOCK "' level warn limit rate 20/second drop
+    nft add rule inet seclab gate drop
+    nft flush chain inet seclab dns_gate && nft add rule inet seclab dns_gate drop
+  fi
+  set +e; trap - ERR
+  echo "$1" > $ST/phase
+}
+
+targets_running() { [ "$(vm_state)" = RUNNING ] && [ -n "$(lxc exec $VM -- sh -c 'docker ps -q --filter label=seclab.role=target 2>/dev/null' 2>/dev/null)" ]; }
+
+session_open() {
+  local id="S-$(date -u +%Y%m%d-%H%M%S)"; local d=$REC/$id/host
+  mkdir -p $d
+  { echo "session: $id"; echo "opened_utc: $(date -u +%FT%TZ)"; uname -a; snap list lxd 2>/dev/null | tail -1;
+    nft --version; } > $d/environment.txt
+  lxc config show $VM --expanded > $d/vm_config.yaml 2>&1
+  lxc info $VM > $d/vm_info.txt 2>&1
+  lxc network show $BR > $d/bridge.yaml 2>&1
+  nft list table inet seclab > $d/firewall.nft 2>&1
+  sha256sum /usr/local/sbin/seclab-ctl /etc/seclab/seclab.nft > $d/control_files.sha256
+  chown -R $OWNER:$OWNER $REC/$id
+  echo $id > $ST/session
+  log "session open $id"
+}
+
+arm_deadline() {
+  systemctl stop seclab-deadline.timer 2>/dev/null; systemctl reset-failed seclab-deadline.service seclab-deadline.timer 2>/dev/null
+  systemd-run --quiet --unit=seclab-deadline --on-active=8h /usr/local/sbin/seclab-ctl stop
+  date -u -d '+8 hours' +%FT%TZ > $ST/deadline
+}
+
+cmd=${1:-status}
+case "$cmd" in
+  status)
+    s=$(vm_state); dl=$(cat $ST/deadline 2>/dev/null); ses=$(cat $ST/session 2>/dev/null)
+    br=$(ip -br link show $BR 2>/dev/null | awk '{print $2}')
+    pc=$(systemctl is-active seclab-pcap.service 2>/dev/null)
+    fw=$(fw_ok && echo loaded || echo MISSING)
+    echo "{\"ok\": true, \"vm\": \"${s:-ABSENT}\", \"phase\": \"$(phase)\", \"bridge\": \"${br:-ABSENT}\", \"firewall\": \"$fw\", \"host_pcap\": \"$pc\", \"deadline\": \"$dl\", \"session\": \"$ses\", \"last_checks\": $(cat $ST/last_checks.json 2>/dev/null || echo null)}"
+    ;;
+  start)
+    log "start"; ensure_fw; set_gate lab
+    ip link set $BR up 2>/dev/null
+    [ "$(vm_state)" = RUNNING ] || lxc start $VM || die "VM start failed"
+    session_open; arm_deadline; ok "started in lab phase, session $(cat $ST/session), auto-stop $(cat $ST/deadline)"
+    ;;
+  stop)
+    log "stop"; set_gate lab
+    lxc stop $VM --timeout 60 2>/dev/null || lxc stop $VM --force 2>/dev/null
+    systemctl stop seclab-deadline.timer 2>/dev/null; rm -f $ST/deadline
+    [ -f $ST/session ] && log "session close $(cat $ST/session)" && mv $ST/session $ST/last_session
+    ok "stopped"
+    ;;
+  kill)
+    log "KILL requested"
+    nft flush chain inet seclab gate 2>/dev/null; nft add rule inet seclab gate drop 2>/dev/null
+    nft flush chain inet seclab dns_gate 2>/dev/null; nft add rule inet seclab dns_gate drop 2>/dev/null
+    echo lab > $ST/phase
+    ip link set $BR down 2>/dev/null
+    lxc stop $VM --force 2>/dev/null
+    systemctl stop seclab-deadline.timer 2>/dev/null; rm -f $ST/deadline
+    [ -f $ST/session ] && mv $ST/session $ST/last_session
+    log "KILL done: gate drop, bridge down, VM $(vm_state)"
+    ok "killed: network cut, bridge down, VM $(vm_state)"
+    ;;
+  net-up) log "net-up"; ensure_fw; set_gate lab; ip link set $BR up; ok "bridge up, lab phase" ;;
+  extend) [ "$(vm_state)" = RUNNING ] || die "VM not running"; log "extend"; arm_deadline; ok "auto-stop $(cat $ST/deadline)" ;;
+  phase-download)
+    targets_running && die "lab targets are running; stop them before opening the internet"
+    log "phase-download"; set_gate download
+    systemctl stop seclab-revert.timer 2>/dev/null; systemctl reset-failed seclab-revert.service seclab-revert.timer 2>/dev/null
+    systemd-run --quiet --unit=seclab-revert --on-active=4h /usr/local/sbin/seclab-ctl phase-lab
+    ok "download phase (internet on, private ranges blocked), reverts to lab phase in 4 h"
+    ;;
+  phase-lab) log "phase-lab"; set_gate lab; systemctl stop seclab-revert.timer 2>/dev/null; ok "lab phase (internet off)" ;;
+  checks)
+    [ "$(phase)" = lab ] || die "checks are only meaningful in lab phase"
+    [ "$(vm_state)" = RUNNING ] || die "VM not running"
+    t() { lxc exec $VM -- timeout 6 sh -c "$1" >/dev/null 2>&1 && echo false || echo true; }  # true = blocked (good)
+    r1=$(t "ping -c1 -W3 $ROUTER"); r2=$(t "nc -z -w3 10.200.0.1 22"); r3=$(t "nc -z -w3 $LANIP 22")
+    r4=$(t "ping -c1 -W3 1.1.1.1 || nc -z -w3 1.1.1.1 443"); r5=$(t "getent hosts example.com")
+    all=false; [ "$r1$r2$r3$r4$r5" = truetruetruetruetrue ] && all=true
+    j="{\"time\": \"$(date -u +%FT%TZ)\", \"router_blocked\": $r1, \"host_bridge_blocked\": $r2, \"host_lan_blocked\": $r3, \"internet_blocked\": $r4, \"dns_blocked\": $r5, \"all_blocked\": $all}"
+    echo "$j" > $ST/last_checks.json; [ -f $ST/session ] && { echo "$j" >> $REC/$(cat $ST/session)/host/checks.jsonl; chown $OWNER:$OWNER $REC/$(cat $ST/session)/host/checks.jsonl; }
+    log "checks all_blocked=$all"; echo "$j"
+    ;;
+  snapshot|restore)
+    n=${2:-}; [[ "$n" =~ ^[a-z0-9-]{1,40}$ ]] || die "name must be a-z 0-9 - (max 40)"
+    log "$cmd $n"
+    if [ "$cmd" = snapshot ]; then lxc snapshot $VM "$n" && ok "snapshot $n"; else
+      lxc stop $VM --force 2>/dev/null; set_gate lab; lxc restore $VM "$n" && ok "restored $n (VM stopped, lab phase)"; fi
+    ;;
+  snapshots) lxc query "/1.0/instances/$VM/snapshots?recursion=1" 2>/dev/null | python3 -c 'import json,sys; print(json.dumps({"ok": True, "snapshots": [{"name": s["name"], "created": s["created_at"]} for s in json.load(sys.stdin)]}))' || die "no VM" ;;
+  *) die "unknown command" ;;
+esac

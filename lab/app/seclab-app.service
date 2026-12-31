@@ -1,0 +1,8 @@
+# User service for the SecGate Lab app (install: cp to ~/.config/systemd/user/, then systemctl --user enable --now seclab-app)
+[Unit]
+Description=SecGate Lab control app (127.0.0.1:8765, local only)
+[Service]
+ExecStart=/usr/bin/python3 %h/beveridge-secgate/lab/app/seclab_app.py --port 8765
+Restart=on-failure
+[Install]
+WantedBy=default.target

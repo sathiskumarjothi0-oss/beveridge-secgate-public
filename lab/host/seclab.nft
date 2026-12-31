@@ -1,0 +1,39 @@
+#!/usr/sbin/nft -f
+# SecGate lab backstop firewall (installed at /etc/seclab/seclab.nft, loaded at boot by seclab-nft.service, before LXD).
+# Separate table; a drop here wins over accepts in any other table (LXD, Docker). Boot default = LAB phase (all closed).
+# seclab-ctl only ever rewrites the two gate chains (lab: drop, download: accept). Private ranges are dropped always.
+table inet seclab
+delete table inet seclab
+table inet seclab {
+  set private4 {
+    type ipv4_addr
+    flags interval
+    elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16,
+                 224.0.0.0/4, 240.0.0.0/4 }
+  }
+  chain gate {
+    log prefix "SECLAB-BLOCK " level warn limit rate 20/second drop
+    drop
+  }
+  chain dns_gate {
+    drop
+  }
+  chain forward {
+    type filter hook forward priority -10; policy accept;
+    oifname "seclabbr0" ct state established,related accept
+    oifname "seclabbr0" log prefix "SECLAB-IN-BLOCK " level warn limit rate 20/second drop
+    oifname "seclabbr0" drop
+    iifname "seclabbr0" meta nfproto ipv6 drop
+    iifname "seclabbr0" ip daddr @private4 log prefix "SECLAB-BLOCK " level warn limit rate 20/second drop
+    iifname "seclabbr0" ip daddr @private4 drop
+    iifname "seclabbr0" jump gate
+  }
+  chain input {
+    type filter hook input priority -10; policy accept;
+    iifname "seclabbr0" ct state established,related accept
+    iifname "seclabbr0" udp dport 67 accept
+    iifname "seclabbr0" meta l4proto { tcp, udp } th dport 53 jump dns_gate
+    iifname "seclabbr0" log prefix "SECLAB-HOST-BLOCK " level warn limit rate 20/second drop
+    iifname "seclabbr0" drop
+  }
+}
